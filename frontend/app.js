@@ -30,6 +30,7 @@
     currentUser: null,
     authMode: "login",
     activeView: "overview",
+    isServerless: false,
   };
 
   // DOM References
@@ -1027,12 +1028,13 @@
   async function loadInterfaces() {
     try {
       const data = await apiRequest("/api/interfaces");
+      state.isServerless = Boolean(data.is_serverless);
       el.ifaceSelect.replaceChildren();
       const interfaces = data.interfaces || [];
       if (interfaces.length === 0) {
         const opt = document.createElement("option");
         opt.value = "";
-        opt.textContent = "No interfaces detected";
+        opt.textContent = data.is_cloud ? "Cloud Mode (Demo / PCAP / Sample)" : "No interfaces detected";
         el.ifaceSelect.appendChild(opt);
       } else {
         for (const iface of interfaces) {
@@ -1048,7 +1050,13 @@
         }
       }
 
-      if (!data.can_live_capture) {
+      if (data.is_cloud) {
+        showNotice(
+          "Cloud Mode Active:",
+          "Test live 3D inspection with Send Demo, Sample, Diagnostic Tools, PCAP Analyzer, or Saved History.",
+          true
+        );
+      } else if (!data.can_live_capture) {
         const reasons = [];
         if (!data.npcap_installed) reasons.push("Npcap is not installed");
         if (!data.is_admin) reasons.push("server is not running as Administrator");
@@ -1083,6 +1091,11 @@
   }
 
   function connectWebSocket() {
+    if (state.isServerless) {
+      setWsStatus("connected", "Cloud Mode Ready");
+      return;
+    }
+
     if (state.reconnectTimer) {
       window.clearTimeout(state.reconnectTimer);
       state.reconnectTimer = null;
@@ -1216,8 +1229,12 @@
           reset: false,
         }),
       });
-      if (res.status) updateCaptureStatusUI(res.status);
-      if (res.stats) updateStatsUI(res.stats, { recordRatePoint: true });
+      if (res.snapshot && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) {
+        applySnapshot(res.snapshot);
+      } else {
+        if (res.status) updateCaptureStatusUI(res.status);
+        if (res.stats) updateStatsUI(res.stats, { recordRatePoint: true });
+      }
 
       const sent = Number(res.sent_packets || 0);
       const alertCount = Number(res.alerts_triggered || 0);
@@ -1256,8 +1273,12 @@
         method: "POST",
         body: JSON.stringify({ reset: true }),
       });
-      if (res.status) updateCaptureStatusUI(res.status);
-      if (res.stats) updateStatsUI(res.stats, { recordRatePoint: true });
+      if (res.snapshot && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) {
+        applySnapshot(res.snapshot);
+      } else {
+        if (res.status) updateCaptureStatusUI(res.status);
+        if (res.stats) updateStatsUI(res.stats, { recordRatePoint: true });
+      }
       hideNotice();
       showToast(
         "Sample Session Loaded",
@@ -1284,7 +1305,48 @@
     }
   }
 
-  function triggerExport(format) {
+  async function triggerExport(format) {
+    if (state.isServerless || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
+      try {
+        const filtered = state.packets.filter(packetMatchesClientFilters);
+        const resp = await fetch("/api/export", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            format,
+            status: state.captureStatus || { mode: "cloud", interface: "Vercel Cloud" },
+            stats: state.stats || {},
+            alerts: state.alerts || [],
+            packets: filtered,
+          }),
+        });
+        if (!resp.ok) throw new Error("Export failed");
+        const blob = await resp.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        if (format === "html") {
+          window.open(blobUrl, "_blank", "noopener");
+          showToast("Audit Report Opened", "Printable HTML session report opened in a new tab.", {
+            variant: "success",
+          });
+        } else {
+          const a = document.createElement("a");
+          a.href = blobUrl;
+          a.download = `netpulse_session.${format}`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          showToast(`Exporting ${format.toUpperCase()}`, "Downloading session data file...", {
+            variant: "info",
+          });
+        }
+        window.setTimeout(() => URL.revokeObjectURL(blobUrl), 30000);
+        return;
+      } catch (err) {
+        showToast("Export Failed", err.message, { variant: "warning" });
+        return;
+      }
+    }
+
     const params = new URLSearchParams({ format });
     const proto = el.protocolFilter.value;
     const search = el.searchInput.value.trim();
@@ -1498,9 +1560,17 @@
   async function handleSaveSession(customTitle = "") {
     try {
       const title = customTitle || el.historyTitleInput.value.trim();
+      const payload = { title };
+      if (state.isServerless && state.packets.length > 0) {
+        payload.mode = (state.captureStatus && state.captureStatus.mode) || "cloud";
+        payload.interface_name = (state.captureStatus && state.captureStatus.interface) || "Vercel Cloud";
+        payload.stats = state.stats;
+        payload.alerts = state.alerts;
+        payload.packets = state.packets;
+      }
       const res = await apiRequest("/api/sessions/save", {
         method: "POST",
-        body: JSON.stringify({ title }),
+        body: JSON.stringify(payload),
       });
       el.historyTitleInput.value = "";
       showToast("Session Saved", `Saved '${res.session.title}' to database.`, {
@@ -1805,8 +1875,12 @@
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(data.detail || "PCAP import failed");
 
-      if (data.status) updateCaptureStatusUI(data.status);
-      if (data.stats) updateStatsUI(data.stats, { recordRatePoint: true });
+      if (data.snapshot && (!state.ws || state.ws.readyState !== WebSocket.OPEN)) {
+        applySnapshot(data.snapshot);
+      } else {
+        if (data.status) updateCaptureStatusUI(data.status);
+        if (data.stats) updateStatsUI(data.stats, { recordRatePoint: true });
+      }
       renderToolResult(el.toolPcapResult, [
         ["File", data.filename],
         ["Loaded Packets", `${data.ingested_packets} / ${data.total_in_file}`],
@@ -1954,14 +2028,14 @@
     });
   }
 
-  document.addEventListener("DOMContentLoaded", () => {
+  document.addEventListener("DOMContentLoaded", async () => {
     initCharts();
     init3DTopology();
     bindEvents();
     initScrollSpy();
     loadCurrentUser();
     loadSavedSessions();
-    loadInterfaces();
+    await loadInterfaces();
     connectWebSocket();
   });
 })();

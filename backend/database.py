@@ -20,7 +20,8 @@ import threading
 from typing import Any
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DB_PATH = _PROJECT_ROOT / "data" / "netpulse.db"
+_IS_SERVERLESS_FS = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
+DEFAULT_DB_PATH = Path("/tmp/netpulse.db") if _IS_SERVERLESS_FS else (_PROJECT_ROOT / "data" / "netpulse.db")
 
 
 def _utc_now_iso() -> str:

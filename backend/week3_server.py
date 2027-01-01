@@ -113,6 +113,19 @@ class PlanUpdateRequest(BaseModel):
 
 class SaveSessionRequest(BaseModel):
     title: str = Field(default="", max_length=120)
+    mode: str | None = Field(default=None, max_length=40)
+    interface_name: str | None = Field(default=None, max_length=120)
+    stats: dict[str, Any] | None = None
+    alerts: list[dict[str, Any]] | None = None
+    packets: list[dict[str, Any]] | None = None
+
+
+class ExportSnapshotRequest(BaseModel):
+    format: str = Field(default="json", pattern="^(?i)(json|csv|html)$")
+    status: dict[str, Any] | None = None
+    stats: dict[str, Any] | None = None
+    alerts: list[dict[str, Any]] | None = None
+    packets: list[dict[str, Any]] | None = None
 
 
 class AgentPacketPayload(BaseModel):
@@ -330,19 +343,27 @@ class NetPulseSessionManager:
         self._last_error: str | None = None
         self._stats_dirty = False
 
-    def _can_live_capture(self) -> tuple[bool, bool, bool]:
-        """Return (can_live, is_admin, npcap_installed)."""
+    def _is_cloud_runtime(self) -> tuple[bool, bool]:
+        """Return (is_cloud, is_serverless)."""
+        is_serverless = bool(os.environ.get("VERCEL"))
         is_cloud = bool(
-            os.environ.get("RENDER")
+            is_serverless
+            or os.environ.get("RENDER")
             or os.environ.get("RAILWAY_ENVIRONMENT")
             or os.environ.get("NETPULSE_CLOUD_MODE")
         )
+        return is_cloud, is_serverless
+
+    def _can_live_capture(self) -> tuple[bool, bool, bool]:
+        """Return (can_live, is_admin, npcap_installed)."""
+        is_cloud, _ = self._is_cloud_runtime()
         npcap_ok = is_npcap_installed() if sys.platform == "win32" else True
         admin_ok = False if is_cloud else is_admin()
         return (npcap_ok and admin_ok), admin_ok, npcap_ok
 
     def get_status(self) -> dict[str, Any]:
         """Return capture state and host capture capability flags."""
+        is_cloud, is_serverless = self._is_cloud_runtime()
         can_live, admin_ok, npcap_ok = self._can_live_capture()
         with self._lock:
             return {
@@ -357,6 +378,8 @@ class NetPulseSessionManager:
                 "can_live_capture": can_live,
                 "is_admin": admin_ok,
                 "npcap_installed": npcap_ok,
+                "is_cloud": is_cloud,
+                "is_serverless": is_serverless,
                 "last_error": self._last_error,
             }
 
@@ -476,11 +499,7 @@ class NetPulseSessionManager:
         reset: bool = False,
     ) -> dict[str, Any]:
         """Start background Scapy AsyncSniffer on the selected interface."""
-        is_cloud = bool(
-            os.environ.get("RENDER")
-            or os.environ.get("RAILWAY_ENVIRONMENT")
-            or os.environ.get("NETPULSE_CLOUD_MODE")
-        )
+        is_cloud, _ = self._is_cloud_runtime()
         can_live, admin_ok, npcap_ok = self._can_live_capture()
         if not can_live:
             if is_cloud:
@@ -594,12 +613,14 @@ class NetPulseSessionManager:
 
         stats = self.get_enriched_stats()
         status = self.get_status()
+        snapshot = self.get_snapshot(packet_limit=200, alert_limit=100)
         self.hub.publish_threadsafe({"type": "stats", "data": stats, "status": status})
         self.hub.publish_threadsafe({"type": "status", "data": status})
         return {
             "loaded_packets": len(sample_packets),
             "status": status,
             "stats": stats,
+            "snapshot": snapshot,
         }
 
     def load_pcap_packets(self, packets: list[Any], *, filename: str) -> dict[str, Any]:
@@ -626,6 +647,7 @@ class NetPulseSessionManager:
 
         stats = self.get_enriched_stats()
         status = self.get_status()
+        snapshot = self.get_snapshot(packet_limit=200, alert_limit=100)
         self.hub.publish_threadsafe({"type": "stats", "data": stats, "status": status})
         self.hub.publish_threadsafe({"type": "status", "data": status})
         return {
@@ -634,6 +656,7 @@ class NetPulseSessionManager:
             "ingested_packets": ingested,
             "status": status,
             "stats": stats,
+            "snapshot": snapshot,
         }
 
     def send_demo_traffic(
@@ -727,12 +750,14 @@ class NetPulseSessionManager:
 
         stats = self.get_enriched_stats()
         status = self.get_status()
+        snapshot = self.get_snapshot(packet_limit=200, alert_limit=100)
         self.hub.publish_threadsafe({"type": "stats", "data": stats, "status": status})
         return {
             "sent_packets": len(demo_packets),
             "alerts_triggered": max(0, alerts_after - alerts_before),
             "status": status,
             "stats": stats,
+            "snapshot": snapshot,
         }
 
     def ingest_agent_packets(
@@ -1139,11 +1164,14 @@ async def serve_dashboard() -> FileResponse:
 @app.get("/api/health")
 async def health_check() -> dict[str, Any]:
     """Health check endpoint."""
+    is_cloud, is_serverless = session_manager._is_cloud_runtime()
     return {
         "status": "ok",
         "service": "netpulse",
         "week": 4,
         "database": db.backend_type,
+        "is_cloud": is_cloud,
+        "is_serverless": is_serverless,
     }
 
 
@@ -1228,23 +1256,38 @@ async def api_list_sessions(request: Request) -> dict[str, Any]:
 
 @app.post("/api/sessions/save")
 async def api_save_session(req: SaveSessionRequest | None, request: Request) -> dict[str, Any]:
-    """Persist the current user's workspace capture session into SQLite history."""
+    """Persist the current user's workspace capture session into SQLite/Postgres history."""
     user, mgr = _get_request_workspace(request)
     stats = mgr.get_enriched_stats()
-    if stats["total_packets"] == 0:
+    status = mgr.get_status()
+    packets = mgr.get_packets(limit=500)["packets"]
+    alerts = mgr.get_alerts(limit=100)
+    mode = str(status.get("mode", "idle"))
+    interface_name = status.get("interface")
+
+    if stats["total_packets"] == 0 and req and req.packets:
+        packets = req.packets[-500:]
+        alerts = req.alerts or []
+        stats = req.stats or {
+            "total_packets": len(packets),
+            "total_bytes": sum(int(p.get("size_bytes", 0)) for p in packets),
+            "security_health": {"score": 100, "grade": "Ready", "encrypted_pct": 0.0},
+        }
+        mode = req.mode or "sample"
+        interface_name = req.interface_name or "Cloud Session"
+
+    if int(stats.get("total_packets", 0)) == 0:
         raise HTTPException(
             status_code=400,
             detail="Capture or load at least 1 packet before saving a session.",
         )
-    status = mgr.get_status()
-    packets = mgr.get_packets(limit=500)["packets"]
-    alerts = mgr.get_alerts(limit=100)
+
     title = (req.title if req else "") or f"NetPulse Capture ({stats['total_packets']} pkts)"
     saved = db.save_capture_session(
         user_id=user["id"] if user else None,
         title=title,
-        mode=str(status.get("mode", "idle")),
-        interface_name=status.get("interface"),
+        mode=mode,
+        interface_name=interface_name,
         stats=stats,
         alerts=alerts,
         packets=packets,
@@ -1308,8 +1351,9 @@ async def api_agent_ingest(
 @app.get("/api/interfaces")
 async def api_list_interfaces(include_all: bool = False) -> dict[str, Any]:
     """List available Windows/host network interfaces and capture capabilities."""
-    interfaces = list_network_interfaces(include_all=include_all)
-    recommended = detect_active_wifi_interface(interfaces)
+    is_cloud, is_serverless = session_manager._is_cloud_runtime()
+    interfaces = list_network_interfaces(include_all=include_all) if not is_serverless else []
+    recommended = detect_active_wifi_interface(interfaces) if interfaces else None
     can_live, admin_ok, npcap_ok = session_manager._can_live_capture()
 
     return {
@@ -1317,6 +1361,8 @@ async def api_list_interfaces(include_all: bool = False) -> dict[str, Any]:
         "can_live_capture": can_live,
         "is_admin": admin_ok,
         "npcap_installed": npcap_ok,
+        "is_cloud": is_cloud,
+        "is_serverless": is_serverless,
         "interfaces": [
             {
                 "index": iface.index,
@@ -1545,32 +1591,22 @@ def _render_html_report(
 </html>"""
 
 
-@app.get("/api/export")
-async def api_export_session(
-    request: Request,
-    format: str = Query(default="json", pattern="^(?i)(json|csv|html)$"),
-    protocol: str | None = Query(default=None),
-    ip: str | None = Query(default=None),
-    search: str | None = Query(default=None),
+def _build_export_response(
+    *,
+    fmt: str,
+    status: dict[str, Any],
+    stats: dict[str, Any],
+    alerts: list[dict[str, Any]],
+    packets: list[dict[str, Any]],
 ) -> Response:
-    """Export the caller's workspace stats, alerts, and packets as CSV, JSON, or printable HTML report."""
-    _, mgr = _get_request_workspace(request)
-    fmt = format.lower()
+    """Build CSV, JSON, or printable HTML export response from capture snapshot data."""
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filtered = mgr.get_packets(
-        protocol=protocol,
-        ip=ip,
-        search=search,
-        limit=MAX_STORED_PACKETS,
-        offset=0,
-    )["packets"]
-
     if fmt == "html":
         report_html = _render_html_report(
-            status=mgr.get_status(),
-            stats=mgr.get_enriched_stats(),
-            alerts=mgr.get_alerts(limit=MAX_STORED_ALERTS),
-            packets=filtered,
+            status=status,
+            stats=stats,
+            alerts=alerts,
+            packets=packets,
         )
         return HTMLResponse(
             content=report_html,
@@ -1600,7 +1636,7 @@ async def api_export_session(
                 "info",
             ]
         )
-        for pkt in filtered:
+        for pkt in packets:
             payload = pkt.get("payload", {})
             writer.writerow(
                 [
@@ -1630,17 +1666,60 @@ async def api_export_session(
 
     export_payload = {
         "exported_at": datetime.now(timezone.utc).isoformat(),
-        "status": mgr.get_status(),
-        "stats": mgr.get_enriched_stats(),
-        "alerts": mgr.get_alerts(limit=MAX_STORED_ALERTS),
-        "packet_count": len(filtered),
-        "packets": filtered,
+        "status": status,
+        "stats": stats,
+        "alerts": alerts,
+        "packet_count": len(packets),
+        "packets": packets,
     }
     return JSONResponse(
         content=export_payload,
         headers={
             "Content-Disposition": f'attachment; filename="netpulse_session_{stamp}.json"'
         },
+    )
+
+
+@app.get("/api/export")
+async def api_export_session(
+    request: Request,
+    format: str = Query(default="json", pattern="^(?i)(json|csv|html)$"),
+    protocol: str | None = Query(default=None),
+    ip: str | None = Query(default=None),
+    search: str | None = Query(default=None),
+) -> Response:
+    """Export the caller's workspace stats, alerts, and packets as CSV, JSON, or printable HTML report."""
+    _, mgr = _get_request_workspace(request)
+    filtered = mgr.get_packets(
+        protocol=protocol,
+        ip=ip,
+        search=search,
+        limit=MAX_STORED_PACKETS,
+        offset=0,
+    )["packets"]
+    return _build_export_response(
+        fmt=format.lower(),
+        status=mgr.get_status(),
+        stats=mgr.get_enriched_stats(),
+        alerts=mgr.get_alerts(limit=MAX_STORED_ALERTS),
+        packets=filtered,
+    )
+
+
+@app.post("/api/export")
+async def api_export_snapshot(req: ExportSnapshotRequest, request: Request) -> Response:
+    """Export an explicit snapshot payload (serverless-safe CSV, JSON, or HTML Audit Report)."""
+    _, mgr = _get_request_workspace(request)
+    packets = req.packets if req.packets is not None else mgr.get_packets(limit=MAX_STORED_PACKETS)["packets"]
+    alerts = req.alerts if req.alerts is not None else mgr.get_alerts(limit=MAX_STORED_ALERTS)
+    stats = req.stats if req.stats is not None else mgr.get_enriched_stats()
+    status = req.status if req.status is not None else mgr.get_status()
+    return _build_export_response(
+        fmt=req.format.lower(),
+        status=status,
+        stats=stats,
+        alerts=alerts,
+        packets=packets,
     )
 
 

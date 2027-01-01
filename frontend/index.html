@@ -1,0 +1,701 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NetPulse — Network &amp; TLS Monitor</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
+  <script src="/static/topology3d.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Primary Navigation Bar -->
+    <nav class="app-navbar" aria-label="Primary Navigation">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">NP</div>
+        <h1>NetPulse</h1>
+      </div>
+
+      <div class="nav-tabs" role="tablist">
+        <button id="navOverviewBtn" class="nav-tab active" type="button" data-view="overview">
+          Overview
+        </button>
+        <button id="navTrafficBtn" class="nav-tab" type="button" data-view="traffic">
+          Live Traffic
+        </button>
+        <button id="navIntelBtn" class="nav-tab" type="button" data-view="intel">
+          Alerts &amp; Intel
+          <span id="navAlertBadge" class="nav-pill-count hidden">0</span>
+        </button>
+        <button id="navToolsBtn" class="nav-tab" type="button" data-view="tools">
+          Tools
+        </button>
+        <button id="navHistoryBtn" class="nav-tab" type="button" data-view="history">
+          History
+        </button>
+        <button id="navAgentBtn" class="nav-tab" type="button" data-view="agent">
+          Agent &amp; Plans
+        </button>
+      </div>
+
+      <div class="auth-bar">
+        <span id="wsBadge" class="status-pill status-connecting">
+          <span class="dot"></span>
+          <span id="wsLabel">Connecting</span>
+        </span>
+
+        <button id="guideBtn" class="btn btn-ghost btn-sm" type="button" title="Glossary &amp; Help">
+          Guide
+        </button>
+
+        <div id="authGuestGroup" class="auth-group">
+          <button id="openLoginBtn" class="btn btn-ghost btn-sm" type="button">Log In</button>
+          <button id="openSignupBtn" class="btn btn-primary btn-sm" type="button">Sign Up</button>
+        </div>
+
+        <div id="authUserGroup" class="auth-group hidden">
+          <span id="userPlanBadge" class="badge badge-https">FREE</span>
+          <span id="userNameLabel" class="user-name-label">—</span>
+          <button id="logoutBtn" class="btn btn-ghost btn-sm" type="button">Log Out</button>
+        </div>
+      </div>
+    </nav>
+
+    <!-- Shared Capture & Action Strip (visible on Overview, Live Traffic, Alerts & Intel) -->
+    <header id="captureControlBar" class="topbar">
+      <div class="topbar-status">
+        <span id="captureBadge" class="status-pill status-idle">
+          <span class="dot"></span>
+          <span id="captureLabel">Idle</span>
+        </span>
+
+        <label class="sr-only" for="ifaceSelect">Network Interface</label>
+        <select id="ifaceSelect" class="control-select" title="Capture Interface">
+          <option value="">Loading interfaces...</option>
+        </select>
+
+        <label class="sr-only" for="bpfPresetSelect">Capture Filter</label>
+        <select id="bpfPresetSelect" class="control-select control-select-bpf" title="BPF Filter">
+          <option value="">All Traffic</option>
+          <option value="tcp port 443">HTTPS (443)</option>
+          <option value="port 53">DNS (53)</option>
+          <option value="tcp port 80">HTTP (80)</option>
+          <option value="icmp">ICMP</option>
+          <option value="__custom__">Custom BPF...</option>
+        </select>
+
+        <input
+          id="bpfCustomInput"
+          class="control-input control-input-bpf hidden"
+          type="text"
+          placeholder="e.g. host 8.8.8.8"
+        />
+      </div>
+
+      <div class="topbar-controls">
+        <button id="captureBtn" class="btn btn-primary btn-sm" type="button">
+          Start Capture
+        </button>
+        <button id="demoBtn" class="btn btn-secondary btn-sm" type="button">
+          Send Demo
+        </button>
+        <button id="sampleBtn" class="btn btn-secondary btn-sm" type="button">
+          Sample
+        </button>
+        <button id="saveSessionBtn" class="btn btn-secondary btn-sm" type="button">
+          Save
+        </button>
+        <button id="clearBtn" class="btn btn-ghost btn-sm" type="button">
+          Clear
+        </button>
+
+        <div class="divider" aria-hidden="true"></div>
+
+        <button id="exportCsvBtn" class="btn btn-ghost btn-sm" type="button">CSV</button>
+        <button id="exportJsonBtn" class="btn btn-ghost btn-sm" type="button">JSON</button>
+        <button id="exportReportBtn" class="btn btn-secondary btn-sm" type="button">Report</button>
+      </div>
+    </header>
+
+    <!-- Contextual Notice Banner -->
+    <div id="noticeBanner" class="notice-banner hidden" role="status">
+      <div class="notice-text">
+        <strong id="noticeTitle">Notice</strong>
+        <span id="noticeMessage"></span>
+      </div>
+      <div class="notice-actions">
+        <button id="noticeSampleBtn" class="btn btn-secondary btn-sm hidden" type="button">
+          Load Sample
+        </button>
+        <button id="noticeCloseBtn" class="btn btn-ghost btn-sm" type="button">Dismiss</button>
+      </div>
+    </div>
+
+    <!-- PAGE 1: OVERVIEW -->
+    <main id="overviewView" class="view-section">
+      <section class="kpi-grid kpi-grid-5" aria-label="Session Metrics">
+        <article class="card kpi-card">
+          <div class="kpi-label">Packets</div>
+          <div id="kpiPackets" class="kpi-value">0</div>
+          <div id="kpiPacketsSub" class="kpi-sub">0.0s span</div>
+        </article>
+
+        <article class="card kpi-card">
+          <div class="kpi-label">Volume</div>
+          <div id="kpiBytes" class="kpi-value">0 B</div>
+          <div id="kpiBytesSub" class="kpi-sub">0.00 kbps</div>
+        </article>
+
+        <article class="card kpi-card">
+          <div class="kpi-label">Rate</div>
+          <div id="kpiPps" class="kpi-value">0.0 pkt/s</div>
+          <div id="kpiPpsSub" class="kpi-sub">0 in 5s window</div>
+        </article>
+
+        <article class="card kpi-card">
+          <div class="kpi-label">HTTPS / TLS</div>
+          <div id="kpiTls" class="kpi-value">0</div>
+          <div id="kpiTlsSub" class="kpi-sub">0.0% encrypted</div>
+        </article>
+
+        <article class="card kpi-card kpi-health-card">
+          <div class="kpi-label-row">
+            <span class="kpi-label">Health</span>
+            <span id="healthGradeBadge" class="badge badge-https">Ready</span>
+          </div>
+          <div id="kpiHealthScore" class="kpi-value">100/100</div>
+          <div id="kpiHealthSub" class="kpi-sub">Idle</div>
+        </article>
+      </section>
+
+      <section class="charts-grid" aria-label="Traffic Charts">
+        <article class="card chart-card">
+          <div class="card-header">
+            <h2>Traffic Rate (PPS)</h2>
+            <span id="rateWindowTag" class="chip">5s window</span>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="rateChart"></canvas>
+            <div id="rateChartFallback" class="chart-fallback hidden">Chart unavailable offline</div>
+          </div>
+        </article>
+
+        <article class="card chart-card">
+          <div class="card-header">
+            <h2>Protocols</h2>
+            <span id="topSrcTag" class="chip">Top Src: —</span>
+          </div>
+          <div class="protocol-layout">
+            <div class="chart-wrap chart-wrap-doughnut">
+              <canvas id="protocolChart"></canvas>
+              <div id="protocolChartFallback" class="chart-fallback hidden">Chart unavailable</div>
+            </div>
+            <ul id="protocolLegend" class="protocol-legend"></ul>
+          </div>
+        </article>
+      </section>
+
+      <div id="overviewAlertStrip" class="alert-banner hidden">
+        <div class="alert-banner-main">
+          <span id="overviewAlertSeverity" class="badge badge-warning">WARNING</span>
+          <span id="overviewAlertText"></span>
+        </div>
+        <button id="overviewViewAlertsBtn" class="btn btn-secondary btn-sm" type="button">
+          View Alerts
+        </button>
+      </div>
+
+      <!-- 3D Live Network Topology Hero -->
+      <article class="card topology3d-card" aria-label="3D Network Topology">
+        <div class="card-header">
+          <div class="topology3d-title">
+            <h2>3D Network Topology</h2>
+            <span id="topologyHoverInfo" class="chip">Drag to rotate • Click node to filter</span>
+          </div>
+          <div class="topology3d-controls">
+            <span class="legend-dot-pill"><i style="background:#22c55e"></i>HTTPS/TLS</span>
+            <span class="legend-dot-pill"><i style="background:#38bdf8"></i>TCP/LAN</span>
+            <span class="legend-dot-pill"><i style="background:#f59e0b"></i>DNS</span>
+            <span class="legend-dot-pill"><i style="background:#ef4444"></i>Alert</span>
+            <button id="topologyRotateBtn" class="btn btn-secondary btn-sm" type="button">Pause 3D</button>
+            <button id="topologyResetBtn" class="btn btn-ghost btn-sm" type="button">Reset</button>
+          </div>
+        </div>
+        <div class="topology3d-stage">
+          <canvas id="topology3dCanvas"></canvas>
+        </div>
+      </article>
+    </main>
+
+    <!-- PAGE 2: LIVE TRAFFIC & INSPECTOR -->
+    <section id="trafficView" class="view-section" aria-label="Live Packet Stream">
+      <div class="section-heading"><span>Live Traffic &amp; Inspector</span></div>
+      <div class="workspace-grid">
+        <article class="card table-card">
+          <div class="table-toolbar">
+            <div class="toolbar-title">
+              <h2>Packet Stream</h2>
+              <span id="packetCountTag" class="chip">0 packets</span>
+            </div>
+
+            <div class="toolbar-filters">
+              <label class="sr-only" for="protocolFilter">Protocol</label>
+              <select id="protocolFilter" class="control-select control-select-sm">
+                <option value="ALL">All Protocols</option>
+                <option value="HTTPS/TLS">HTTPS/TLS</option>
+                <option value="TCP">TCP</option>
+                <option value="UDP">UDP</option>
+                <option value="DNS">DNS</option>
+                <option value="ICMP">ICMP</option>
+                <option value="Other">Other</option>
+              </select>
+
+              <label class="sr-only" for="searchInput">Search</label>
+              <input
+                id="searchInput"
+                class="control-input"
+                type="search"
+                placeholder="Search IP, port, SNI, text..."
+              />
+
+              <button id="clearFiltersBtn" class="btn btn-ghost btn-sm" type="button">Reset</button>
+
+              <label class="toggle-label">
+                <input id="autoScrollToggle" type="checkbox" checked />
+                <span>Auto-scroll</span>
+              </label>
+            </div>
+          </div>
+
+          <div id="packetTableScroll" class="table-scroll table-scroll-tall">
+            <table class="packet-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Time</th>
+                  <th>Source</th>
+                  <th>Destination</th>
+                  <th>Protocol</th>
+                  <th>Bytes</th>
+                  <th>Details</th>
+                </tr>
+              </thead>
+              <tbody id="packetTableBody">
+                <tr>
+                  <td colspan="7" class="empty-cell">No packets captured yet.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <aside class="card inspector-card" aria-label="Packet Inspector">
+          <div class="card-header">
+            <div>
+              <h2>Packet Inspector</h2>
+              <p id="inspectorSubtitle" class="card-sub">Select a row</p>
+            </div>
+            <button id="closeInspectorBtn" class="btn btn-ghost btn-sm hidden" type="button">Clear</button>
+          </div>
+
+          <div id="inspectorEmpty" class="empty-state inspector-empty">
+            Select a packet to view headers, TLS status, image preview, and hex dump.
+          </div>
+
+          <div id="inspectorContent" class="inspector-content hidden">
+            <div id="tlsEncryptionBanner" class="tls-callout hidden">
+              <strong>Encrypted HTTPS/TLS</strong>
+              <p id="tlsEncryptionNote">Payload content is encrypted/protected.</p>
+            </div>
+
+            <div class="inspector-section">
+              <h3>Headers</h3>
+              <dl id="inspectorHeadersGrid" class="kv-grid"></dl>
+            </div>
+
+            <div class="inspector-section">
+              <div class="section-row">
+                <h3>Payload</h3>
+                <span id="payloadStatusBadge" class="badge badge-neutral">—</span>
+              </div>
+              <div class="payload-meta-row">
+                <span>Type: <strong id="payloadContentType">—</strong></span>
+                <span>Size: <strong id="payloadSize">0 B</strong></span>
+              </div>
+
+              <div id="imagePreviewBox" class="image-preview-box hidden">
+                <img id="imagePreviewEl" alt="Decoded image preview" />
+                <span id="imagePreviewCaption" class="card-sub"></span>
+              </div>
+
+              <div class="inspector-tabs">
+                <button id="tabPreviewBtn" class="tab-btn active" type="button">Summary</button>
+                <button id="tabHexBtn" class="tab-btn" type="button">Hex / ASCII</button>
+              </div>
+
+              <pre id="payloadPreview" class="payload-preview"></pre>
+              <pre id="payloadHexDump" class="payload-preview payload-hex hidden"></pre>
+              <dl id="payloadMetadataGrid" class="kv-grid kv-grid-compact"></dl>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- PAGE 3: ALERTS & INTELLIGENCE -->
+    <section id="intelView" class="view-section" aria-label="Security Alerts and Intelligence">
+      <div class="section-heading"><span>Alerts &amp; Intelligence</span></div>
+      <article id="alertsSection" class="card alerts-card">
+        <div class="card-header">
+          <div class="alerts-title-wrap">
+            <h2>Security Alerts</h2>
+            <span id="alertCountBadge" class="badge badge-neutral">0 alerts</span>
+          </div>
+        </div>
+
+        <div id="latestAlertBanner" class="alert-banner hidden">
+          <div class="alert-banner-main">
+            <span id="latestAlertSeverity" class="badge badge-warning">WARNING</span>
+            <span id="latestAlertText"></span>
+          </div>
+          <button id="filterLatestAlertIpBtn" class="btn btn-ghost btn-sm" type="button">
+            Filter IP
+          </button>
+        </div>
+
+        <div id="alertsFeed" class="alerts-feed">
+          <div class="empty-state compact-empty">No alerts detected.</div>
+        </div>
+      </article>
+
+      <div class="intel-grid intel-grid-3">
+        <article class="card">
+          <div class="card-header">
+            <h2>Top Domains</h2>
+            <span id="domainCountTag" class="chip">0</span>
+          </div>
+          <div id="topDomainsList" class="rank-list">
+            <div class="empty-state compact-empty">No domains observed.</div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>Top Sources</h2>
+            <span id="talkerCountTag" class="chip">0</span>
+          </div>
+          <div id="topTalkersList" class="rank-list">
+            <div class="empty-state compact-empty">No sources recorded.</div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>Conversations</h2>
+            <span id="convCountTag" class="chip">0</span>
+          </div>
+          <div id="topConversationsList" class="rank-list">
+            <div class="empty-state compact-empty">No conversations recorded.</div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- SECTION 4: ALL-IN-ONE NETWORK TOOLKIT -->
+    <section id="toolsView" class="view-section" aria-label="Network and Security Toolkit">
+      <div class="section-heading"><span>Network Toolkit</span></div>
+      <div class="tools-grid">
+        <!-- 1. SSL / TLS Certificate Inspector -->
+        <article class="card tool-card">
+          <div class="card-header">
+            <h2>SSL / TLS Certificate Checker</h2>
+            <span class="badge badge-https">TLS</span>
+          </div>
+          <form id="toolSslForm" class="tool-form">
+            <input id="toolSslHost" class="control-input tool-grow" type="text" placeholder="e.g. github.com" required />
+            <input id="toolSslPort" class="control-input tool-port" type="number" min="1" max="65535" placeholder="443" />
+            <button id="toolSslBtn" class="btn btn-primary btn-sm" type="submit">Inspect</button>
+          </form>
+          <div id="toolSslResult" class="tool-result hidden"></div>
+        </article>
+
+        <!-- 2. DNS & Reverse Lookup -->
+        <article class="card tool-card">
+          <div class="card-header">
+            <h2>DNS &amp; Reverse Lookup</h2>
+            <span class="badge badge-dns">DNS</span>
+          </div>
+          <form id="toolDnsForm" class="tool-form">
+            <input id="toolDnsQuery" class="control-input tool-grow" type="text" placeholder="e.g. google.com or 8.8.8.8" required />
+            <button id="toolDnsBtn" class="btn btn-primary btn-sm" type="submit">Lookup</button>
+          </form>
+          <div id="toolDnsResult" class="tool-result hidden"></div>
+        </article>
+
+        <!-- 3. IP Intelligence & Subnet Calculator -->
+        <article class="card tool-card">
+          <div class="card-header">
+            <h2>IP Info &amp; CIDR Subnet Calculator</h2>
+            <span class="badge badge-tcp">IPv4 / IPv6</span>
+          </div>
+          <form id="toolSubnetForm" class="tool-form">
+            <input id="toolSubnetQuery" class="control-input tool-grow" type="text" placeholder="e.g. 192.168.1.0/24 or 8.8.8.8" required />
+            <button id="toolSubnetBtn" class="btn btn-primary btn-sm" type="submit">Calculate</button>
+          </form>
+          <div id="toolSubnetResult" class="tool-result hidden"></div>
+        </article>
+
+        <!-- 4. Port Reachability & Latency -->
+        <article class="card tool-card">
+          <div class="card-header">
+            <h2>Port Reachability &amp; Latency</h2>
+            <span class="badge badge-icmp">TCP</span>
+          </div>
+          <form id="toolPortForm" class="tool-form">
+            <input id="toolPortHost" class="control-input tool-grow" type="text" placeholder="e.g. 1.1.1.1 or github.com" required />
+            <input id="toolPortNum" class="control-input tool-port" type="number" min="1" max="65535" placeholder="443" />
+            <button id="toolPortBtn" class="btn btn-primary btn-sm" type="submit">Check</button>
+          </form>
+          <div id="toolPortResult" class="tool-result hidden"></div>
+        </article>
+
+        <!-- 5. Payload Encoder / Hash Lab -->
+        <article class="card tool-card">
+          <div class="card-header">
+            <h2>Payload Decoder &amp; Hash Lab</h2>
+            <span class="badge badge-udp">Codec</span>
+          </div>
+          <form id="toolTransformForm" class="tool-form tool-form-stack">
+            <textarea id="toolTransformInput" class="control-input tool-textarea" rows="2" placeholder="Paste Base64, Hex, URL text, or string..."></textarea>
+            <div class="tool-form-row">
+              <select id="toolTransformOp" class="control-select tool-grow">
+                <option value="base64_encode">Base64 Encode</option>
+                <option value="base64_decode">Base64 Decode</option>
+                <option value="hex_encode">Hex Encode</option>
+                <option value="hex_decode">Hex Decode</option>
+                <option value="url_encode">URL Encode</option>
+                <option value="url_decode">URL Decode</option>
+                <option value="sha256">SHA-256 Hash</option>
+                <option value="md5">MD5 Hash</option>
+              </select>
+              <button id="toolTransformBtn" class="btn btn-primary btn-sm" type="submit">Run</button>
+            </div>
+          </form>
+          <pre id="toolTransformResult" class="payload-preview hidden"></pre>
+        </article>
+
+        <!-- 6. PCAP / PCAPNG File Analyzer -->
+        <article class="card tool-card">
+          <div class="card-header">
+            <h2>PCAP / PCAPNG File Analyzer</h2>
+            <span class="badge badge-other">Capture</span>
+          </div>
+          <form id="toolPcapForm" class="tool-form">
+            <input id="toolPcapFile" class="control-input tool-grow" type="file" accept=".pcap,.pcapng,.cap" required />
+            <button id="toolPcapBtn" class="btn btn-primary btn-sm" type="submit">Analyze</button>
+          </form>
+          <div id="toolPcapResult" class="tool-result hidden"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- SECTION 5: SAVED HISTORY -->
+    <section id="historyView" class="view-section" aria-label="Saved Sessions">
+      <div class="section-heading"><span>Saved History</span></div>
+      <article class="card">
+        <div class="card-header">
+          <h2>Saved Sessions</h2>
+          <div class="history-save-bar">
+            <input
+              id="historyTitleInput"
+              class="control-input"
+              type="text"
+              placeholder="Session title..."
+            />
+            <button id="historySaveBtn" class="btn btn-primary btn-sm" type="button">Save Current</button>
+            <button id="historyRefreshBtn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+          </div>
+        </div>
+
+        <div class="table-scroll history-table-scroll">
+          <table class="packet-table">
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Title</th>
+                <th>Source</th>
+                <th>Packets</th>
+                <th>Volume</th>
+                <th>Encrypted</th>
+                <th>Alerts</th>
+                <th>Health</th>
+                <th>Saved At</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="savedSessionsBody">
+              <tr>
+                <td colspan="10" class="empty-cell">No saved sessions.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <!-- PAGE 5: AGENT & PLANS -->
+    <section id="agentPlansView" class="view-section" aria-label="Remote Agent and Plans">
+      <div class="section-heading"><span>Agent &amp; Plans</span></div>
+      <div class="saas-grid">
+        <article class="card">
+          <div class="card-header">
+            <h2>Remote Windows Agent</h2>
+            <span class="badge badge-https">Live Bridge</span>
+          </div>
+
+          <div id="agentGuestPrompt" class="notice-banner">
+            <div class="notice-text">
+              <strong>Account Required:</strong>
+              <span>Sign up or log in to generate your private Agent Token.</span>
+            </div>
+            <button id="agentOpenSignupBtn" class="btn btn-primary btn-sm" type="button">Sign Up</button>
+          </div>
+
+          <div id="agentTokenBox" class="agent-box hidden">
+            <label class="kpi-label" for="agentTokenValue">Agent Token</label>
+            <div class="token-row">
+              <input id="agentTokenValue" class="control-input token-input" type="text" readonly />
+              <button id="copyAgentTokenBtn" class="btn btn-secondary btn-sm" type="button">Copy</button>
+              <button id="rotateAgentTokenBtn" class="btn btn-ghost btn-sm" type="button">Rotate</button>
+            </div>
+
+            <label class="kpi-label" for="agentCmdPreview" style="margin-top:12px;display:block;">Run on Windows (Admin PowerShell)</label>
+            <div class="token-row">
+              <input id="agentCmdPreview" class="control-input token-input" type="text" readonly />
+              <button id="copyAgentCmdBtn" class="btn btn-primary btn-sm" type="button">Copy</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>Plans</h2>
+            <span id="plansCurrentBadge" class="badge badge-neutral">Guest</span>
+          </div>
+
+          <div class="plans-grid">
+            <div class="plan-card" id="planCardFree">
+              <div class="plan-head">
+                <h3>Starter</h3>
+                <span class="plan-price">$0<span>/mo</span></span>
+              </div>
+              <ul class="plan-features">
+                <li>HTTPS/TLS &amp; SNI monitor</li>
+                <li>Live rate &amp; protocol charts</li>
+                <li>Burst &amp; port scan alerts</li>
+                <li>CSV / JSON export</li>
+              </ul>
+              <button id="selectFreePlanBtn" class="btn btn-secondary" type="button">Select Free</button>
+            </div>
+
+            <div class="plan-card plan-card-pro" id="planCardPro">
+              <div class="plan-head">
+                <h3>Pro Security</h3>
+                <span class="plan-price">$19<span>/mo</span></span>
+              </div>
+              <ul class="plan-features">
+                <li>Unlimited saved history</li>
+                <li>Remote agent streaming</li>
+                <li>Image &amp; Hex inspector</li>
+                <li>HTML audit reports</li>
+              </ul>
+              <button id="selectProPlanBtn" class="btn btn-primary" type="button">Upgrade to Pro</button>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <!-- Glossary Modal -->
+  <div id="guideModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="guideModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="guideModalTitle">Quick Glossary</h2>
+        <button id="guideCloseBtn" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+      <div class="modal-body glossary-grid">
+        <div class="glossary-item">
+          <strong>Packet</strong>
+          <p>A unit of data sent over a network.</p>
+        </div>
+        <div class="glossary-item">
+          <strong>IP Address</strong>
+          <p>Unique device or server address on a network.</p>
+        </div>
+        <div class="glossary-item">
+          <strong>LAN / Public / Loopback</strong>
+          <p><b>LAN</b> = local Wi-Fi. <b>Public</b> = external internet. <b>Loopback</b> = 127.0.0.1 (local PC).</p>
+        </div>
+        <div class="glossary-item">
+          <strong>HTTPS / TLS / SNI</strong>
+          <p>Encrypted web traffic. <b>SNI</b> shows the domain name during handshake.</p>
+        </div>
+        <div class="glossary-item">
+          <strong>TCP / UDP / DNS / ICMP</strong>
+          <p><b>TCP</b> reliable web, <b>UDP</b> fast streams, <b>DNS</b> name lookup, <b>ICMP</b> ping.</p>
+        </div>
+        <div class="glossary-item">
+          <strong>Port &amp; Port Scan</strong>
+          <p>Service door number (443 HTTPS, 80 HTTP). Rapidly probing many ports triggers an alert.</p>
+        </div>
+        <div class="glossary-item">
+          <strong>Burst &amp; DNS Flood</strong>
+          <p>High packet or DNS query spike from one IP within a 2s window.</p>
+        </div>
+        <div class="glossary-item">
+          <strong>Payload / ASCII / Hex</strong>
+          <p>Inner packet data shown as readable text, image, or base-16 bytes.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Login / Sign Up Modal -->
+  <div id="authModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <h2 id="authModalTitle">Account</h2>
+        <button id="authCloseBtn" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+
+      <div class="inspector-tabs" style="margin-bottom:12px;">
+        <button id="authTabLoginBtn" class="tab-btn active" type="button">Log In</button>
+        <button id="authTabSignupBtn" class="tab-btn" type="button">Sign Up</button>
+      </div>
+
+      <form id="authForm" class="auth-form">
+        <div id="authNameRow" class="form-field hidden">
+          <label for="authNameInput">Full Name</label>
+          <input id="authNameInput" class="control-input" type="text" placeholder="Ayesha Khan" />
+        </div>
+        <div class="form-field">
+          <label for="authEmailInput">Email</label>
+          <input id="authEmailInput" class="control-input" type="email" required placeholder="you@example.com" />
+        </div>
+        <div class="form-field">
+          <label for="authPasswordInput">Password (min 6 chars)</label>
+          <input id="authPasswordInput" class="control-input" type="password" required minlength="6" placeholder="••••••••" />
+        </div>
+        <div id="authErrorMsg" class="form-error hidden"></div>
+        <button id="authSubmitBtn" class="btn btn-primary" type="submit">Log In</button>
+      </form>
+    </div>
+  </div>
+</body>
+</html>
